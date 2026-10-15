@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180" role="img" aria-labelledby="title desc">
+  <title id="title">City Track</title>
+  <desc id="desc">City Track handwritten CT logo</desc>
+  <g fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke-width="10" d="M116 52c-24-22-50 17-55 47-5 31 5 52 24 54 20 2 39-20 55-55"/>
+    <path stroke-width="10" d="M137 50h93M183 51c-7 27-15 59-22 94"/>
+  </g>
+  <text x="187" y="132" fill="#fff" font-family="cursive" font-size="25" font-style="italic" transform="rotate(-68 187 132)">TRACK</text>
+</svg>

@@ -1,0 +1,14 @@
+{
+  "name": "sih-integrated-project",
+  "private": true,
+  "scripts": {
+    "dev": "npm --prefix frontend run dev",
+    "dev:backend": "backend\\run_backend.bat",
+    "dev:all": "npm --prefix frontend exec -- concurrently -k -n frontend,backend -c blue,green \"npm --prefix frontend run dev\" \"backend\\run_backend.bat\"",
+    "build": "npm --prefix frontend run build",
+    "install:frontend": "npm --prefix frontend install"
+  },
+  "dependencies": {
+    "leaflet-routing-machine": "^3.2.12"
+  }
+}

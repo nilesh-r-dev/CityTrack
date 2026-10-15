@@ -1,0 +1,16 @@
+[
+  {
+    "road_segment_id": "ROAD_CAM_01_TO_CAM_02",
+    "road_name": "Camera 01 to Camera 02 Corridor",
+    "area": "Urban Corridor",
+    "points": [
+      { "latitude": 18.555137, "longitude": 73.961896 },
+      { "latitude": 18.55502, "longitude": 73.96174 },
+      { "latitude": 18.5549, "longitude": 73.96152 },
+      { "latitude": 18.55476, "longitude": 73.96124 },
+      { "latitude": 18.5546, "longitude": 73.96102 },
+      { "latitude": 18.55445, "longitude": 73.96078 },
+      { "latitude": 18.554309, "longitude": 73.960372 }
+    ]
+  }
+]

@@ -1,0 +1,13 @@
+ultralytics
+opencv-python
+rapidocr_onnxruntime
+onnxruntime
+numpy
+fastapi
+uvicorn[standard]
+httpx
+python-dotenv
+python-multipart
+psycopg2-binary
+redis
+kafka-python
