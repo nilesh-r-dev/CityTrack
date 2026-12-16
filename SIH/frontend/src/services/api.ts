@@ -2,7 +2,7 @@
 import axios from "axios";
 import type { Alert, AnalyticsData, Camera, Trajectory, VehicleDetection } from "@/types";
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? "https://citytrack-uphq.onrender.com" : "http://localhost:8204");
+export const API_BASE_URL = import.meta.env["VITE_API_BASE_URL"] || (import.meta.env.PROD ? "https://citytrack-uphq.onrender.com" : "http://localhost:8204");
 
 export const http = axios.create({
   baseURL: API_BASE_URL,
@@ -166,7 +166,7 @@ const fallbackDashboard = () => ({
 });
 
 const fallbackAnalytics = (): AnalyticsData => ({
-  hourlyTraffic: [
+  hourly_trend: [
     { label: "00:00", value: 6 },
     { label: "04:00", value: 10 },
     { label: "08:00", value: 30 },
@@ -174,12 +174,12 @@ const fallbackAnalytics = (): AnalyticsData => ({
     { label: "16:00", value: 36 },
     { label: "20:00", value: 18 },
   ],
-  vehicleTypes: [
+  traffic_density: [
     { label: "Car", value: 58 },
     { label: "Truck", value: 24 },
     { label: "Bike", value: 18 },
   ],
-  cameraStats: [
+  camera_counts: [
     { label: "CAM_01", value: 40 },
     { label: "CAM_02", value: 26 },
     { label: "CAM_03", value: 22 },
@@ -346,7 +346,7 @@ export const api = {
     if (index < 0) {
       throw new Error("This camera was not found in this browser.");
     }
-    const updatedCamera = { ...cameras[index], ...updates };
+    const updatedCamera: Camera = { ...cameras[index]!, ...updates };
     cameras[index] = updatedCamera;
     saveUserCameras(cameras);
     return updatedCamera;
