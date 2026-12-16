@@ -2,7 +2,7 @@
 import axios from "axios";
 import type { Alert, AnalyticsData, Camera, Trajectory, VehicleDetection } from "@/types";
 
-export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? "https://citytrack.onrender.com" : "http://localhost:8204");
+export const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || (import.meta.env.PROD ? "https://citytrack-uphq.onrender.com" : "http://localhost:8204");
 
 export const http = axios.create({
   baseURL: API_BASE_URL,
