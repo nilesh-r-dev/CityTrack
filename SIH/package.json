@@ -9,6 +9,7 @@
     "install:frontend": "npm --prefix frontend install"
   },
   "dependencies": {
+    "@tanstack/react-start": "^1.170.1",
     "leaflet-routing-machine": "^3.2.12"
   }
 }
