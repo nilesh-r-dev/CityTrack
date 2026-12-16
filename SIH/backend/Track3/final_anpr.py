@@ -31,6 +31,8 @@ MODEL_PATH = r"best.pt"
 
 VIDEO_DIR = r"test_videos"
 
+OUTPUT_DIR = os.path.join("runs", "final_anpr")
+
 VIDEO_EXTENSIONS = (
     ".mp4",
     ".avi",
@@ -47,7 +49,7 @@ JSON_PATH = os.path.join(
 )
 
 # Kafka configuration
-KAFKA_SERVER = "localhost:9092"
+KAFKA_SERVER = os.getenv("KAFKA_SERVER", "localhost:9092")
 KAFKA_TOPIC = "vehicle-events"
 
 CONF_THRESHOLD = 0.20
