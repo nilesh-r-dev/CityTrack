@@ -2,6 +2,7 @@ import os
 import re
 import json
 import sys
+import tempfile
 import cv2
 import numpy as np
 from collections import defaultdict, Counter
@@ -13,21 +14,33 @@ if BACKEND_DIR not in sys.path:
 
 from app.detection_events import deduplicate_detection_events
 
-from ultralytics import YOLO
-from rapidocr_onnxruntime import RapidOCR
-from kafka import KafkaProducer
+# CityTrack low-memory ONNX inference
+ANPR_ENGINE = os.getenv(
+    "ANPR_ENGINE",
+    "onnx" if os.getenv("RENDER", "").lower() in {"true", "1"} else "torch",
+).strip().lower()
+if ANPR_ENGINE not in {"onnx", "torch"}:
+    raise ValueError("ANPR_ENGINE must be onnx or torch")
+USE_CLOUD_ONNX = ANPR_ENGINE == "onnx"
 
-try:
-    import torch
-except ImportError:
+if USE_CLOUD_ONNX:
+    from cloud_detector import CloudPlateDetector, LazyOCR, release_memory
     torch = None
+    cv2.setNumThreads(1)
+else:
+    from ultralytics import YOLO
+    from rapidocr_onnxruntime import RapidOCR
+    try:
+        import torch
+    except ImportError:
+        torch = None
 
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-MODEL_PATH = r"best.pt"
+MODEL_PATH = os.path.join(BACKEND_DIR, "best.onnx" if USE_CLOUD_ONNX else "best.pt")
 
 VIDEO_DIR = r"test_videos"
 
@@ -523,12 +536,19 @@ def create_timestamp(
 # PROCESS CAMERA
 # ============================================================
 
-def process_camera(
-    camera_id,
-    video_path,
-    model,
-    ocr
-):
+def process_camera(camera_id, video_path, model, ocr):
+    with tempfile.TemporaryDirectory(prefix="citytrack-crops-") as crop_dir:
+        if USE_CLOUD_ONNX:
+            model.reset()
+        try:
+            return _process_camera(camera_id, video_path, model, ocr, crop_dir)
+        finally:
+            if USE_CLOUD_ONNX:
+                model.release()
+                ocr.release()
+
+
+def _process_camera(camera_id, video_path, model, ocr, crop_dir):
 
     print()
     print("=" * 70)
@@ -542,9 +562,14 @@ def process_camera(
         )
     )
 
-    cap = cv2.VideoCapture(
-        video_path
-    )
+    if USE_CLOUD_ONNX and hasattr(cv2, "CAP_PROP_N_THREADS"):
+        cap = cv2.VideoCapture(video_path, cv2.CAP_FFMPEG,
+                               [cv2.CAP_PROP_N_THREADS, 1])
+        if not cap.isOpened():
+            cap.release()
+            cap = cv2.VideoCapture(video_path)
+    else:
+        cap = cv2.VideoCapture(video_path)
 
     if not cap.isOpened():
 
@@ -620,65 +645,68 @@ def process_camera(
             frame_number += 1
             continue
 
-        results = model.track(
-            frame,
-            persist=True,
-            tracker="bytetrack.yaml",
-            conf=CONF_THRESHOLD,
-            imgsz=IMG_SIZE,
-            device=DEVICE,
-            verbose=False
-        )
+        if USE_CLOUD_ONNX:
+            xyxy, confidences, track_ids = model.track(frame)
+        else:
+            results = model.track(
+                frame,
+                persist=True,
+                tracker="bytetrack.yaml",
+                conf=CONF_THRESHOLD,
+                imgsz=IMG_SIZE,
+                device=DEVICE,
+                verbose=False
+            )
 
-        if not results:
+            if not results:
 
-            frame_number += 1
+                frame_number += 1
 
-            continue
+                continue
 
-        result = results[0]
+            result = results[0]
 
-        if result.boxes is None:
+            if result.boxes is None:
 
-            frame_number += 1
+                frame_number += 1
 
-            continue
+                continue
 
-        boxes = result.boxes
+            boxes = result.boxes
 
-        if boxes.xyxy is None:
+            if boxes.xyxy is None:
 
-            frame_number += 1
+                frame_number += 1
 
-            continue
+                continue
 
-        xyxy = (
-            boxes.xyxy
-            .cpu()
-            .numpy()
-        )
-
-        confidences = (
-            boxes.conf
-            .cpu()
-            .numpy()
-        )
-
-        if boxes.id is not None:
-
-            track_ids = (
-                boxes.id
+            xyxy = (
+                boxes.xyxy
                 .cpu()
                 .numpy()
-                .astype(int)
             )
 
-        else:
-
-            track_ids = (
-                [None]
-                * len(xyxy)
+            confidences = (
+                boxes.conf
+                .cpu()
+                .numpy()
             )
+
+            if boxes.id is not None:
+
+                track_ids = (
+                    boxes.id
+                    .cpu()
+                    .numpy()
+                    .astype(int)
+                )
+
+            else:
+
+                track_ids = (
+                    [None]
+                    * len(xyxy)
+                )
 
         # ====================================================
         # STORE EVERY DETECTION
@@ -688,7 +716,7 @@ def process_camera(
             zip(xyxy, confidences, track_ids)
         ):
             if track_id is None or int(track_id) < 0:
-                track_id = -(frame_number * max(len(xyxy), 1) + detection_index + 1)
+                track_id = -(total_detections + 1)
             else:
                 track_id = int(track_id)
 
@@ -716,21 +744,22 @@ def process_camera(
             
             
             crop_list = track_data[track_id]["best_crops"]
+            if len(crop_list) >= BEST_CROPS and quality <= crop_list[-1]["quality"]:
+                continue
 
-            crop_list.append(
-                {
-                    "frame": frame_number,
-                    "detector_confidence": float(detector_confidence),
-                    "quality": quality,
-                    "crop": crop
-                }
-            )
-
-            # Keep only the best crops per track.
-            crop_list.sort(
-                key=lambda item: item["quality"],
-                reverse=True
-            )
+            # Lossless, disk-backed crops; retain no reference to the full frame.
+            crop_path = os.path.join(crop_dir, f"{total_detections}.png")
+            if not cv2.imwrite(crop_path, crop):
+                raise OSError(f"Could not save a temporary plate crop: {crop_path}")
+            crop_list.append({
+                "frame": frame_number,
+                "detector_confidence": float(detector_confidence),
+                "quality": quality,
+                "crop_path": crop_path,
+            })
+            crop_list.sort(key=lambda item: item["quality"], reverse=True)
+            for obsolete in crop_list[BEST_CROPS:]:
+                os.remove(obsolete["crop_path"])
             del crop_list[BEST_CROPS:]
 
 
@@ -738,6 +767,11 @@ def process_camera(
         frame_number += 1
 
     cap.release()
+    # Never hold both ONNX detection and OCR models in memory at once.
+    if USE_CLOUD_ONNX:
+        # Last frame/crop and decoded tensors are no longer needed.
+        frame = crop = None
+        model.release()
 
     print()
     print(
@@ -805,10 +839,17 @@ def process_camera(
 
         for item in crops:
 
-            results = run_ocr(
-                ocr,
-                item["crop"]
-            )
+            if USE_CLOUD_ONNX:
+                # Load outside run_ocr's per-crop exception handler so a
+                # missing/broken OCR model fails the job instead of silently
+                # producing zero recognized plates.
+                ocr.load()
+            crop = cv2.imread(item["crop_path"], cv2.IMREAD_COLOR)
+            if crop is None:
+                raise OSError(f"Could not read a temporary plate crop: {item['crop_path']}")
+            results = run_ocr(ocr, crop)
+            del crop
+            os.remove(item["crop_path"])
 
             for result in results:
 
@@ -1006,6 +1047,7 @@ def publish_to_kafka(events):
         KAFKA_TOPIC
     )
 
+    from kafka import KafkaProducer
     producer = KafkaProducer(
         bootstrap_servers=KAFKA_SERVER,
         value_serializer=lambda value:
@@ -1115,23 +1157,28 @@ def main():
         f"Inference device: {DEVICE} | image size: {IMG_SIZE} | frame stride: {FRAME_STRIDE}"
     )
 
-    model = YOLO(
-        MODEL_PATH
-    )
-
-    if torch is not None and torch.cuda.is_available() and DEVICE.startswith("cuda"):
-        model.to(DEVICE)
-        print("YOLO is using GPU:", torch.cuda.get_device_name(0))
-    elif torch is None or not torch.cuda.is_available():
-        print("CUDA unavailable; YOLO will use CPU")
+    if USE_CLOUD_ONNX:
+        print("Using low-memory ONNX CPU engine", flush=True)
+        model = CloudPlateDetector(MODEL_PATH, CONF_THRESHOLD)
+        ocr = LazyOCR()
     else:
-        print("YOLO is using CPU")
+        model = YOLO(
+            MODEL_PATH
+        )
 
-    print(
-        "Loading RapidOCR..."
-    )
+        if torch is not None and torch.cuda.is_available() and DEVICE.startswith("cuda"):
+            model.to(DEVICE)
+            print("YOLO is using GPU:", torch.cuda.get_device_name(0))
+        elif torch is None or not torch.cuda.is_available():
+            print("CUDA unavailable; YOLO will use CPU")
+        else:
+            print("YOLO is using CPU")
 
-    ocr = RapidOCR()
+        print(
+            "Loading RapidOCR..."
+        )
+
+        ocr = RapidOCR()
 
     # ========================================================
     # PROCESS ALL CAMERAS
