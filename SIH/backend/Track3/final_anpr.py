@@ -41,7 +41,7 @@ VIDEO_EXTENSIONS = (
     ".wmv"
 )
 
-OUTPUT_DIR = r"runs\final_anpr"
+OUTPUT_DIR = os.path.join("runs", "final_anpr")
 
 JSON_PATH = os.path.join(
     OUTPUT_DIR,
@@ -975,6 +975,12 @@ def process_camera(
 # ============================================================
 
 def publish_to_kafka(events):
+    # The Render web service has no local Kafka broker. Preserve Kafka locally.
+    default_kafka = "false" if os.getenv("RENDER", "").lower() == "true" else "true"
+    if os.getenv("ANPR_ENABLE_KAFKA", default_kafka).lower() not in {"1", "true", "yes"}:
+        print("Kafka publishing disabled; JSON results retained.", flush=True)
+        return
+
 
     if not events:
 
@@ -1205,7 +1211,7 @@ def main():
     # ========================================================
 
     with open(
-        JSON_PATH,
+        JSON_PATH + ".tmp",
         "w",
         encoding="utf-8"
     ) as file:
@@ -1215,6 +1221,7 @@ def main():
             file,
             indent=2
         )
+    os.replace(JSON_PATH + ".tmp", JSON_PATH)
 
     # ========================================================
     # FINAL RESULTS

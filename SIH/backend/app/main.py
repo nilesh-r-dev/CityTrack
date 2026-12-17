@@ -28,6 +28,10 @@ ROAD_SEGMENTS_PATH = TRACK5_DIR / "integration_road_segments.json"
 BLACKLIST_PATH = BACKEND_DIR / "runs" / "blacklist.json"
 BLACKLIST: list[dict[str, Any]] = []
 PROCESS_SESSIONS: dict[str, dict[str, Any]] = {}
+# One batch at a time because Track3 shares its upload and result directories.
+PROCESS_TASKS: set[asyncio.Task] = set()
+PROCESS_RESULTS: dict[str, dict[str, Any]] = {}
+
 DEFAULT_CAMERA_COORDINATES = {
     "CAM_01": {"lat": 18.555137, "lng": 73.961896},
     "CAM_02": {"lat": 18.554309, "lng": 73.960372},
@@ -67,7 +71,7 @@ BLACKLIST = load_blacklist()
 app = FastAPI(title="SIH Integrated ANPR API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://citytrack-chi.vercel.app", "https://citytrack-2txd.vercel.app", "http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:5173", "http://127.0.0.1:5173", "https://citytrack-chi.vercel.app", "https://citytrack-2txd.vercel.app"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -240,7 +244,7 @@ def run_track3(camera_metadata: dict[str, dict[str, float]]) -> dict[str, Any]:
         cwd=BACKEND_DIR,
         capture_output=True,
         text=True,
-        timeout=3600,
+        timeout=int(os.getenv("ANPR_JOB_TIMEOUT_SECONDS", "900")),
         env=environment,
     )
     detected_box_counts = re.findall(r"Total plate detections:\s*(\d+)", result.stdout)
@@ -603,7 +607,21 @@ def delete_blacklist(entry_id: str) -> dict[str, Any]:
 
 @app.get("/api/videos/status")
 def video_status() -> dict[str, Any]:
-    return {"status": "idle", "queue": len(PROCESS_SESSIONS), "current": None, "sessions": list(PROCESS_SESSIONS.values())}
+    active = [job for job in PROCESS_SESSIONS.values() if job["status"] == "processing"]
+    return {
+        "status": "processing" if active else "idle",
+        "queue": len(active),
+        "current": active[0] if active else None,
+        "sessions": list(PROCESS_SESSIONS.values()),
+    }
+
+
+@app.get("/api/videos/jobs/{job_id}")
+def video_job(job_id: str) -> dict[str, Any]:
+    job = PROCESS_SESSIONS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Processing job not found. The backend may have restarted.")
+    return {**job, "result": PROCESS_RESULTS.get(job_id)}
 
 
 @app.get("/api/videos/results")
@@ -617,6 +635,8 @@ async def upload_videos(
     normalize_names: bool = False,
     camera_ids: list[str] | None = None,
 ) -> dict[str, Any]:
+    if any(job["status"] == "processing" for job in PROCESS_SESSIONS.values()):
+        raise HTTPException(status_code=409, detail="A video batch is already processing.")
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     saved = []
     for index, file in enumerate(files, start=1):
@@ -647,6 +667,7 @@ async def process_videos(
     files: list[UploadFile] = File(...),
     camera_ids: list[str] | None = Form(default=None),
     camera_metadata: str | None = Form(default=None),
+    background: bool = False,
 ) -> dict[str, Any]:
     if camera_ids is None:
         camera_ids = [f"CAM_{index:02d}" for index in range(1, len(files) + 1)]
@@ -687,6 +708,8 @@ async def process_videos(
             raise HTTPException(status_code=422, detail=f"Invalid coordinates for camera {camera_id}.")
         metadata_by_camera[camera_id] = {"latitude": latitude, "longitude": longitude}
 
+    if any(job["status"] == "processing" for job in PROCESS_SESSIONS.values()):
+        raise HTTPException(status_code=409, detail="A video batch is already processing. Wait for it to finish.")
     for existing in UPLOAD_DIR.iterdir() if UPLOAD_DIR.exists() else []:
         if existing.is_file() and existing.suffix.lower() in {".mp4", ".avi", ".mov", ".mkv", ".wmv"}:
             existing.unlink()
@@ -695,8 +718,43 @@ async def process_videos(
     RESULTS_PATH.unlink(missing_ok=True)
     session_id = str(uuid.uuid4())
     PROCESS_SESSIONS[session_id] = {"id": session_id, "status": "processing", "files": upload["files"]}
-    result = run_track3(metadata_by_camera)
-    PROCESS_SESSIONS[session_id]["status"] = "completed" if result["returncode"] == 0 else "failed"
+
+    task = asyncio.create_task(_run_video_job(session_id, upload, metadata_by_camera))
+    PROCESS_TASKS.add(task)
+    task.add_done_callback(PROCESS_TASKS.discard)
+    if background:
+        return {"ok": True, "job_id": session_id, "status": "processing"}
+    # Keep Swagger and older clients compatible, without blocking the event loop.
+    await asyncio.shield(task)
+    return PROCESS_RESULTS[session_id]
+
+
+async def _run_video_job(session_id, upload, metadata_by_camera) -> None:
+    job = PROCESS_SESSIONS[session_id]
+    print(f"ANPR job {session_id} started", flush=True)
+    try:
+        result = await asyncio.to_thread(run_track3, metadata_by_camera)
+        print(f"ANPR job {session_id} exit code: {result['returncode']}", flush=True)
+        if result.get("stdout"):
+            print(result["stdout"], flush=True)
+        if result.get("stderr"):
+            print(result["stderr"], flush=True)
+        response = _build_video_job_result(upload, result)
+        if result["returncode"] == 0 and not RESULTS_PATH.is_file():
+            response = {"ok": False, "message": "The AI process did not produce a results file. Verify the input video and backend logs."}
+        if result["returncode"] in (-9, 137):
+            response["message"] = "The AI process was killed (possible memory limit). Check Render logs and memory metrics."
+    except subprocess.TimeoutExpired:
+        response = {"ok": False, "message": "AI processing exceeded its time limit. Try a shorter video or more backend resources."}
+    except Exception as error:
+        print(f"ANPR job {session_id} failed: {error!r}", flush=True)
+        response = {"ok": False, "message": "AI processing failed. Check the backend logs."}
+    PROCESS_RESULTS[session_id] = response
+    job["status"] = "completed" if response.get("ok") else "failed"
+    print(f"ANPR job {session_id}: {job['status']}", flush=True)
+
+
+def _build_video_job_result(upload, result) -> dict[str, Any]:
     events = read_events()
     analysis_message = (
         f"Analysis completed: {len(events)} readable license plate(s) recognized."
@@ -762,4 +820,6 @@ async def websocket(websocket: WebSocket) -> None:
             await asyncio.sleep(2)
     except WebSocketDisconnect:
         return
+
+
 
